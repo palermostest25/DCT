@@ -14,6 +14,10 @@ import tempfile
 
 CONTROL = Path('/etc/betterdocker')
 STATE = Path('/var/lib/betterdocker/installer/release.json')
+# DCT: additional release keys, each a root-owned NAME.pem with its DER SHA-256
+# in NAME.sha256. Metadata signed by one of them must identify its downstream
+# distribution and revision. See dct/enhancements.json (multi-key-release-trust).
+EXTRA_KEYS = CONTROL / 'trusted-keys.d'
 MANIFEST = '.release.json'
 SIGNATURE = '.release.sig'
 SOURCE_PATHS = ('assets', 'frontend', 'backend', 'scripts', 'systemd', 'packaging', 'install.sh', 'start.sh', 'README.md', 'API_DOCS.md', 'CONTRIBUTING.md', 'SECURITY.md', 'RELEASE_NOTES.md', 'requirements-test.txt', 'LICENSE')
@@ -54,24 +58,61 @@ def safe_hashes(values):
     return values
 
 
-def read_manifest(path, signature, key, pin, expected=None):
-    if not re.fullmatch(r'[0-9a-f]{64}', pin or '') or fingerprint(key) != pin:
-        raise ValueError('Release public-key fingerprint mismatch')
+def extra_keys(directory=None):
+    directory = EXTRA_KEYS if directory is None else directory
+    if not directory.exists():
+        return []
+    protected(directory)
+    result = []
+    for key in sorted(directory.glob('*.pem')):
+        pin = key.with_suffix('.sha256')
+        protected(key); protected(pin)
+        result.append((key, pin.read_text().strip()))
+    return result
+
+
+def downstream_revision(metadata):
+    return metadata.get('downstream', {}).get('revision', 0)
+
+
+def read_manifest(path, signature, key, pin, expected=None, extra=None):
     raw = Path(path).read_bytes()
     if len(raw) > 4 * 1024 * 1024 or Path(signature).stat().st_size > 16384:
         raise ValueError('Release metadata or signature is too large')
-    # Parse exactly the bytes authenticated by OpenSSL, even if a caller replaces the file.
-    with tempfile.TemporaryDirectory() as folder:
-        data = Path(folder) / 'metadata'
-        data.write_bytes(raw)
-        subprocess.run(['openssl', 'dgst', '-sha256', '-verify', str(key), '-signature', str(signature), str(data)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    candidates = [(key, pin, False)] + [(k, p, True) for k, p in (extra_keys() if extra is None else extra)]
+    failure = None
+    for candidate, candidate_pin, downstream in candidates:
+        if not re.fullmatch(r'[0-9a-f]{64}', candidate_pin or '') or fingerprint(candidate) != candidate_pin:
+            failure = failure or ValueError('Release public-key fingerprint mismatch')
+            continue
+        # Parse exactly the bytes authenticated by OpenSSL, even if a caller replaces the file.
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder) / 'metadata'
+            data.write_bytes(raw)
+            try:
+                subprocess.run(['openssl', 'dgst', '-sha256', '-verify', str(candidate), '-signature', str(signature), str(data)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError as error:
+                failure = failure or error
+                continue
+        return parse_manifest(raw, expected, downstream)
+    raise failure
+
+
+def parse_manifest(raw, expected, downstream):
     result = json.loads(raw, object_pairs_hook=pairs)
-    if set(result) != {'format', 'version', 'artifacts', 'source'} or type(result['format']) is not int or result['format'] != 1:
+    fields = {'format', 'version', 'artifacts', 'source'} | ({'downstream'} if downstream else set())
+    if set(result) != fields or type(result['format']) is not int or result['format'] != 1:
         raise ValueError('Unsupported release metadata')
     version(result['version'])
     if expected and result['version'] != expected:
         raise ValueError('Release version mismatch')
     safe_hashes(result['artifacts']); safe_hashes(result['source'])
+    if downstream:
+        identity = result['downstream']
+        if not isinstance(identity, dict) or not re.fullmatch(r'[a-z][a-z0-9-]{1,31}', str(identity.get('name', ''))) \
+                or type(identity.get('revision')) is not int or identity['revision'] < 1:
+            raise ValueError('Downstream release metadata must name its distribution and revision')
+        return result
     names = {'install.sh', 'betterdockers-' + result['version'] + '.tar.gz', 'proxmox-betterdockers_' + result['version'] + '_all.deb'}
     if set(result['artifacts']) != names:
         raise ValueError('Release must identify installer, source archive and DEB')
@@ -126,10 +167,11 @@ def check_version(metadata, allow_downgrade=False, state=None, manifest_digest=N
     if state.exists():
         protected(state)
         saved = json.loads(state.read_text())
-        installed = saved['version']
-        if metadata['version'] == installed and manifest_digest and saved.get('manifest_sha256') != manifest_digest and not allow_downgrade:
+        installed = (version(saved['version']), saved.get('revision', 0))
+        candidate = (version(metadata['version']), downstream_revision(metadata))
+        if candidate == installed and manifest_digest and saved.get('manifest_sha256') != manifest_digest and not allow_downgrade:
             raise ValueError('This version already identifies a different signed release')
-        if version(metadata['version']) < version(installed) and not allow_downgrade:
+        if candidate < installed and not allow_downgrade:
             raise ValueError('Downgrade refused; use --allow-downgrade deliberately')
 
 
@@ -161,7 +203,7 @@ def record(root):
     fd, temporary = tempfile.mkstemp(dir=STATE.parent)
     try:
         with os.fdopen(fd, 'w') as handle:
-            json.dump({'version': metadata['version'], 'manifest_sha256': digest(root / MANIFEST)}, handle)
+            json.dump({'version': metadata['version'], 'revision': downstream_revision(metadata), 'manifest_sha256': digest(root / MANIFEST)}, handle)
             handle.flush(); os.fsync(handle.fileno())
         os.replace(temporary, STATE)
     finally:
