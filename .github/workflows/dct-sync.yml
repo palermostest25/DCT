@@ -34,6 +34,8 @@ jobs:
       - name: Synchronise
         env:
           GH_TOKEN: ${{ github.token }}
+          # gh would otherwise default to the 'upstream' remote's repository.
+          GH_REPO: ${{ github.repository }}
         run: |
           git remote add upstream https://github.com/GDLev/Dockers-for-PVE.git
           python3 dct/sync.py

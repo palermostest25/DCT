@@ -33,7 +33,11 @@ def git(*args, check=True, capture=True):
 
 
 def gh(*args, check=True):
-    result = subprocess.run(['gh', *args], text=True, capture_output=True)
+    # Always this repository: with an 'upstream' git remote, gh would otherwise pick the
+    # upstream project as its default repository (and open issues or releases there).
+    repository = os.environ.get('GITHUB_REPOSITORY') or 'palermostest25/DCT'
+    env = dict(os.environ, GH_REPO=repository)
+    result = subprocess.run(['gh', *args], text=True, capture_output=True, env=env)
     if check and result.returncode:
         raise RuntimeError(f'gh {" ".join(args)} failed:\n{result.stdout}{result.stderr}')
     return result

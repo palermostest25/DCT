@@ -46,8 +46,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TESTED: ${{ inputs.tested_commit }}
+          TESTED_RUN: ${{ inputs.tested_run }}
         run: |
           [ -z "$TESTED" ] || [ "$TESTED" = "$(git rev-parse HEAD)" ] || { echo "main moved since the tested commit $TESTED"; exit 1; }
+          if [ -n "$TESTED_RUN" ]; then
+            # Only a successful DCT Integration Tests run of exactly this commit counts.
+            run=$(gh run view "$TESTED_RUN" --json headSha,conclusion,workflowName --jq '[.headSha, .conclusion, .workflowName] | join(" ")')
+            [ "$run" = "$(git rev-parse HEAD) success DCT Integration Tests" ] || { echo "Run $TESTED_RUN did not pass DCT Integration Tests on this commit: $run"; exit 1; }
+          fi
           version=$(python3 dct/packaging/build.py version)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -100,7 +106,8 @@ jobs:
           umask 077
           key="$RUNNER_TEMP/release-key.pem"; printf '%s\n' "$RELEASE_METADATA_KEY" > "$key"
           stage="$RUNNER_TEMP/out/${{ steps.channel.outputs.channel }}"
-          companions="$RUNNER_TEMP/out/companions$([ "${{ steps.channel.outputs.channel }}" = experimental ] && echo -experimental)"
+          companions="$RUNNER_TEMP/out/companions"
+          if [ "${{ steps.channel.outputs.channel }}" = experimental ]; then companions="$companions-experimental"; fi
           umask 022; mkdir -p "$RUNNER_TEMP/dist"
           python3 dct/packaging/build.py sign --stage "$stage" --key "$key" --out "$RUNNER_TEMP/dist"
           rm -f "$key"
