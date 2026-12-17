@@ -790,6 +790,10 @@ require PVE::API2::BetterDocker::Snapshots;
 PVE::API2::BetterDocker::Snapshots::register_api();
 
 PVE::BetterDocker::Firewall::register_api(__PACKAGE__);
+# DCT: distribution panel API from the optional dct-distribution package.
+if (eval { require PVE::API2::DCTDistribution; 1 }) {
+    __PACKAGE__->register_method({ subclass => 'PVE::API2::DCTDistribution', path => 'distribution' });
+}
 package PVE::BetterDocker::BulkClient;
 sub get {
     my ($self, $url) = @_;
