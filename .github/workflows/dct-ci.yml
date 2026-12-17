@@ -90,14 +90,17 @@ jobs:
       - run: sudo /var/lib/betterdocker-ci/python/bin/python tests/check_release_artifacts.py
 
   pve:
-    name: Proxmox VE (${{ matrix.runtime }})
+    name: Proxmox VE (${{ matrix.runtime }}, from ${{ matrix.start }})
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        runtime: [rootless, rootful]
+        include:
+          - { runtime: rootless, start: deb }
+          - { runtime: rootful, start: deb }
+          - { runtime: rootless, start: script }
     outputs:
       kvm: ${{ steps.kvm.outputs.available }}
     steps:
@@ -139,17 +142,24 @@ jobs:
           python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" > "$RUNNER_TEMP/http.log" 2>&1 &
           vm=dct/tests/pve-vm/vm.sh; img=$RUNNER_TEMP/vm/image
           $vm start "$img"
-          $vm ssh "$img" "bash -s $TEST_SITE ${{ matrix.runtime }}" < dct/tests/pve-vm/scenarios.sh 2>&1 | tee "$RUNNER_TEMP/scenarios.log"
+          $vm ssh "$img" "bash -s $TEST_SITE ${{ matrix.runtime }} ${{ matrix.start }}" < dct/tests/pve-vm/scenarios.sh 2>&1 | tee "$RUNNER_TEMP/scenarios.log"
+          if [ "${{ matrix.runtime }}-${{ matrix.start }}" = rootless-deb ]; then
+            # Real screenshots of the working interface (test VM only; throwaway password).
+            password=$(openssl rand -hex 12)
+            $vm ssh "$img" "echo root:$password | chpasswd"
+            (cd "$RUNNER_TEMP" && npm install --silent playwright@1.52.0 >/dev/null && npx playwright install --with-deps chromium >/dev/null)
+            cp dct/tests/pve-vm/screenshot.mjs "$RUNNER_TEMP/" && PVE_PASSWORD=$password node "$RUNNER_TEMP/screenshot.mjs" "$RUNNER_TEMP/screenshots" || echo '::warning::screenshots failed'
+          fi
           $vm ssh "$img" 'systemctl reboot' || true
           sleep 30; $vm wait "$img"
           $vm ssh "$img" 'bash -s' < dct/tests/pve-vm/after-reboot.sh 2>&1 | tee -a "$RUNNER_TEMP/scenarios.log"
       - name: Results
         if: always() && steps.kvm.outputs.available == 'true'
         run: |
-          grep -E '^(PASS|FAIL) ' "$RUNNER_TEMP/scenarios.log" | tee "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt" || true
-          { echo "### Proxmox VE integration (${{ matrix.runtime }})"; echo; sed 's/^PASS /- ✅ /; s/^FAIL /- ❌ /' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"; } >> "$GITHUB_STEP_SUMMARY"
-          if grep -q '^FAIL ' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"; then exit 1; fi
-          grep -q '^PASS Interrupted package transaction recovery' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"
+          grep -E '^(PASS|FAIL) ' "$RUNNER_TEMP/scenarios.log" | tee "$RUNNER_TEMP/results-${{ matrix.runtime }}-${{ matrix.start }}.txt" || true
+          { echo "### Proxmox VE integration (${{ matrix.runtime }}, from ${{ matrix.start }})"; echo; sed 's/^PASS /- ✅ /; s/^FAIL /- ❌ /' "$RUNNER_TEMP/results-${{ matrix.runtime }}-${{ matrix.start }}.txt"; } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q '^FAIL ' "$RUNNER_TEMP/results-${{ matrix.runtime }}-${{ matrix.start }}.txt"; then exit 1; fi
+          grep -q '^PASS Interrupted package transaction recovery' "$RUNNER_TEMP/results-${{ matrix.runtime }}-${{ matrix.start }}.txt"
       - name: Collect VM logs
         if: failure() && steps.kvm.outputs.available == 'true'
         run: |
@@ -158,12 +168,13 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: pve-${{ matrix.runtime }}-logs
+          name: pve-${{ matrix.runtime }}-${{ matrix.start }}-logs
           path: |
             ${{ runner.temp }}/scenarios.log
             ${{ runner.temp }}/results-*.txt
             ${{ runner.temp }}/console.log
             ${{ runner.temp }}/vm-journal.log
+            ${{ runner.temp }}/screenshots/
           if-no-files-found: ignore
           retention-days: 30
 

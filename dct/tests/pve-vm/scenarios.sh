@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Integration scenarios, run as root inside a disposable Proxmox VE VM.
-#   scenarios.sh SITE_URL RUNTIME
+#   scenarios.sh SITE_URL RUNTIME START
+# START=deb:    fresh node, DCT installer with the Original channel, then the Updates window to Enhanced.
+# START=script: node installed with upstream's own install.sh, then the DCT installer takes it over.
 # Each step prints "PASS <name>" or stops with "FAIL <name>". The runner collects the log.
 set -Eeuo pipefail
-SITE=$1 RUNTIME=${2:-rootless}
+SITE=$1 RUNTIME=${2:-rootless} START=${3:-deb}
 NODE=$(hostname -s)
 VMID=150
 export DEBIAN_FRONTEND=noninteractive
@@ -31,10 +33,18 @@ integration_current() { python3 /usr/local/lib/betterdocker/patch.py status; sys
 apt-get install -y -q jq >/dev/null
 echo "Proxmox VE: $(pveversion)  kernel: $(uname -r)  runtime: $RUNTIME"
 
-step "Fresh installation from the Original channel ($RUNTIME)"
-curl -fsSL "$SITE/install.sh" | DCT_REPOSITORY="$SITE/apt" bash -s -- --channel=original --runtime="$RUNTIME" --yes
-[[ $(version) != *+dct* ]]
-dct-distribution status
+if [[ $START == script ]]; then
+    step "Upstream install.sh installation ($RUNTIME)"
+    upstream=$(curl -fsSL "$SITE/status.json" | jq -r '.channels.original["proxmox-betterdockers"]')
+    curl -fsSL "https://raw.githubusercontent.com/GDLev/Dockers-for-PVE/v$upstream/install.sh" | bash -s -- install --runtime="$RUNTIME" --yes
+    if dpkg-query -W proxmox-betterdockers 2>/dev/null; then exit 1; fi
+    python3 /usr/local/lib/betterdocker/patch.py status
+else
+    step "Fresh installation from the Original channel ($RUNTIME)"
+    curl -fsSL "$SITE/install.sh" | DCT_REPOSITORY="$SITE/apt" bash -s -- --channel=original --runtime="$RUNTIME" --yes
+    [[ $(version) != *+dct* ]]
+    dct-distribution status
+fi
 integration_current
 pvesh get "/nodes/$NODE/docker" --diagnostics 1 --output-format json | jq -c '.[0] | {addon, runtime, integration}'
 pass
@@ -48,19 +58,33 @@ BEFORE=$(guests); echo "guests: $BEFORE"
 [[ $BEFORE == *'"running"'* ]]
 pass
 
-step 'Proxmox VE Updates window lists the enhanced package'
-dct-distribution channel enhanced
-pvesh create "/nodes/$NODE/apt/update" --output-format json | jq -r . > /tmp/upid
-wait_task "$(cat /tmp/upid)"
-pvesh get "/nodes/$NODE/apt/update" --output-format json | jq -r '.[] | "\(.Package) \(.OldVersion) -> \(.Version)"' | tee /tmp/updates
-grep -q '^proxmox-betterdockers .* -> .*+dct' /tmp/updates
-pass
+if [[ $START == script ]]; then
+    step 'DCT installer takes over the upstream script installation'
+    curl -fsSL "$SITE/install.sh" | DCT_REPOSITORY="$SITE/apt" bash -s -- --dry-run | tee /tmp/dry
+    grep -q "installed by upstream's install.sh" /tmp/dry
+    curl -fsSL "$SITE/install.sh" | DCT_REPOSITORY="$SITE/apt" bash -s -- --yes
+    [[ $(version) == *+dct* ]]
+    integration_current
+    [[ $(guests) == "$BEFORE" ]]
+    pass
+else
+    step 'Proxmox VE Updates window lists the enhanced package'
+    dct-distribution channel enhanced
+    pvesh create "/nodes/$NODE/apt/update" --output-format json | jq -r . > /tmp/upid
+    wait_task "$(cat /tmp/upid)"
+    pvesh get "/nodes/$NODE/apt/update" --output-format json | jq -r '.[] | "\(.Package) \(.OldVersion) -> \(.Version)"' | tee /tmp/updates
+    grep -q '^proxmox-betterdockers .* -> .*+dct' /tmp/updates
+    pass
 
-step 'Upgrade as the Upgrade button does (apt-get dist-upgrade)'
-apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
-[[ $(version) == *+dct* ]]
-integration_current
-[[ $(guests) == "$BEFORE" ]]
+    step 'Upgrade as the Upgrade button does (apt-get dist-upgrade)'
+    apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
+    [[ $(version) == *+dct* ]]
+    integration_current
+    [[ $(guests) == "$BEFORE" ]]
+    pass
+fi
+
+step 'Distribution API reports the enhanced build'
 pvesh get "/nodes/$NODE/docker/distribution" --output-format json | jq -c '{distribution, installed, channel, compatibility}'
 pass
 
