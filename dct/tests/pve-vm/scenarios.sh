@@ -46,6 +46,11 @@ guests() { dct list --output-format json | jq -c '[.[] | {vmid, status}] | sort_
 integration_current() { python3 /usr/local/lib/betterdocker/patch.py status; systemctl is-active --quiet pveproxy pvedaemon; }
 
 apt-get install -y -q jq >/dev/null
+# pvestatd reports the node online shortly after boot; upstream's installer skips offline nodes.
+for _ in $(seq 1 60); do
+    [[ $(pvesh get /nodes --output-format json | jq -r --arg n "$NODE" '.[] | select(.node == $n) | .status') == online ]] && break
+    sleep 5
+done
 [[ -d /sys/class/net/vmbr0/bridge ]] || { echo "FAIL setup: test bridge vmbr0 is missing"; ip -br link; exit 1; }
 echo "Proxmox VE: $(pveversion)  kernel: $(uname -r)  runtime: $RUNTIME"
 
