@@ -1,0 +1,160 @@
+name: DCT Release and Sign
+# Builds, tests, signs and releases DCT packages, then publishes the APT repository.
+# Runs when dct/release.json changes on main (a new upstream release or DCT revision), or
+# after the sync workflow promoted an integration branch that already passed every test.
+on:
+  push:
+    branches: [main]
+    paths: ['dct/release.json']
+  workflow_dispatch:
+    inputs:
+      tested_commit:
+        description: Commit that already passed DCT Integration Tests (set by promotion)
+        type: string
+        default: ''
+      tested_run:
+        description: Run ID of those tests
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: dct-release
+  cancel-in-progress: false
+jobs:
+  test:
+    if: inputs.tested_run == ''
+    uses: ./.github/workflows/dct-ci.yml
+    permissions:
+      contents: write
+      actions: write
+
+  build:
+    name: Build (no secrets)
+    needs: test
+    if: always() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && inputs.tested_run != ''))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      released: ${{ steps.version.outputs.released }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED: ${{ inputs.tested_commit }}
+        run: |
+          [ -z "$TESTED" ] || [ "$TESTED" = "$(git rev-parse HEAD)" ] || { echo "main moved since the tested commit $TESTED"; exit 1; }
+          version=$(python3 dct/packaging/build.py version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" >/dev/null 2>&1; then echo released=true >> "$GITHUB_OUTPUT"; echo "::notice::v$version is already released; releases are immutable."; else echo released=false >> "$GITHUB_OUTPUT"; fi
+      - name: Build packages
+        if: steps.version.outputs.released == 'false'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q apt-utils
+          version=${{ steps.version.outputs.version }}
+          python3 dct/packaging/build.py enhanced --out "$RUNNER_TEMP/out/enhanced"
+          python3 dct/packaging/build.py enhanced --out "$RUNNER_TEMP/out/experimental" --experimental "${{ github.run_number }}"
+          python3 dct/packaging/build.py companion dct-distribution --version "$version" --out "$RUNNER_TEMP/out/companions"
+          python3 dct/packaging/build.py companion dct-microvm --version "$version" --out "$RUNNER_TEMP/out/companions"
+          python3 dct/packaging/build.py companion dct-distribution --version "$version~exp${{ github.run_number }}" --out "$RUNNER_TEMP/out/companions-experimental"
+          python3 dct/packaging/build.py companion dct-microvm --version "$version~exp${{ github.run_number }}" --out "$RUNNER_TEMP/out/companions-experimental"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.version.outputs.released == 'false'
+        with: { name: release-stage, path: '${{ runner.temp }}/out', retention-days: 7 }
+
+  sign:
+    name: Sign (protected)
+    needs: [test, build]
+    if: always() && needs.build.result == 'success' && needs.build.outputs.released == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    outputs:
+      channel: ${{ steps.channel.outputs.channel }}
+      tag: ${{ steps.channel.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, ref: '${{ needs.build.outputs.commit }}' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: release-stage, path: '${{ runner.temp }}/out' }
+      - id: channel
+        run: |
+          result="${{ needs.test.outputs.result }}"
+          [ -n "${{ inputs.tested_run }}" ] && result=passed
+          case "$result" in
+            passed) channel=enhanced; version=${{ needs.build.outputs.version }} ;;
+            unavailable) channel=experimental; version=${{ needs.build.outputs.version }}~exp${{ github.run_number }}
+              echo "::warning::Proxmox VE integration tests could not run; publishing to the Experimental channel only." ;;
+            *) echo "Tests did not pass ($result); nothing is released and the last release stays current."; exit 1 ;;
+          esac
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"; echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Sign release metadata and build final packages
+        env:
+          RELEASE_METADATA_KEY: ${{ secrets.RELEASE_METADATA_KEY }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/release-key.pem"; printf '%s\n' "$RELEASE_METADATA_KEY" > "$key"
+          stage="$RUNNER_TEMP/out/${{ steps.channel.outputs.channel }}"
+          companions="$RUNNER_TEMP/out/companions$([ "${{ steps.channel.outputs.channel }}" = experimental ] && echo -experimental)"
+          umask 022; mkdir -p "$RUNNER_TEMP/dist"
+          python3 dct/packaging/build.py sign --stage "$stage" --key "$key" --out "$RUNNER_TEMP/dist"
+          rm -f "$key"
+          cp "$companions"/*.deb "$RUNNER_TEMP/dist/"
+          cp dct/keys/dct-release-key.pem dct/keys/dct-archive-keyring.asc "$RUNNER_TEMP/dist/"
+          (cd "$RUNNER_TEMP/dist" && sha256sum -- *.deb *.tar.gz RELEASE.json RELEASE.sig dct-release-key.pem dct-archive-keyring.asc > SHA256SUMS && cat SHA256SUMS)
+          openssl dgst -sha256 -verify dct/keys/dct-release-key.pem -signature "$RUNNER_TEMP/dist/RELEASE.sig" "$RUNNER_TEMP/dist/RELEASE.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: release-dist, path: '${{ runner.temp }}/dist', retention-days: 30 }
+
+  release:
+    name: GitHub release
+    needs: [build, sign]
+    if: always() && needs.sign.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, ref: '${{ needs.build.outputs.commit }}' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: release-dist, path: '${{ runner.temp }}/dist' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.tested_run == ''
+        continue-on-error: true
+        with: { pattern: 'pve-*-logs', path: '${{ runner.temp }}/tests', merge-multiple: true }
+      - name: Test results of the promoted integration run
+        if: inputs.tested_run != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "${{ inputs.tested_run }}" --pattern 'pve-*-logs' --dir "$RUNNER_TEMP/tests"
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ inputs.tested_run || github.run_id }}
+        run: python3 dct/release_notes.py --tag "${{ needs.sign.outputs.tag }}" --channel "${{ needs.sign.outputs.channel }}" --tests "$RUNNER_TEMP/tests" --tests-url "$TESTS_URL" > "$RUNNER_TEMP/notes.md"
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ needs.sign.outputs.tag }}"
+          flags=(--latest)
+          [ "${{ needs.sign.outputs.channel }}" = experimental ] && flags=(--prerelease --latest=false)
+          gh release create "$tag" --target "${{ needs.build.outputs.commit }}" --title "DCT ${tag#v}" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}" "$RUNNER_TEMP"/dist/*
+
+  publish:
+    needs: release
+    if: always() && needs.release.result == 'success'
+    uses: ./.github/workflows/dct-publish.yml
+    secrets: inherit
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write

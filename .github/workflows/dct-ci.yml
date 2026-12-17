@@ -1,0 +1,204 @@
+name: DCT Integration Tests
+# Builds DCT packages, checks every enhancement, runs upstream's own checks, and runs the
+# integration scenarios in disposable Proxmox VE VMs on GitHub-hosted runners (nested KVM).
+# Nothing here uses repository secrets, and nothing runs on private infrastructure.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '*.md']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to test (default: the selected branch)
+        type: string
+        default: ''
+      promote:
+        description: Promote an integration/* branch to main when everything passes
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      ref: { type: string, default: '' }
+    outputs:
+      result:
+        description: passed, failed or unavailable
+        value: ${{ jobs.summary.outputs.result }}
+permissions:
+  contents: read
+concurrency:
+  group: dct-ci-${{ inputs.ref || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  TEST_SITE: http://10.0.2.2:8080
+jobs:
+  build:
+    name: Build and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ inputs.ref }}', persist-credentials: false, fetch-depth: 0 }
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q apt-utils zstd
+      - name: Every enhancement is present
+        run: python3 dct/enhancements.py verify
+      - name: DCT unit tests
+        run: python3 dct/tests/test_dct.py -v
+      - name: Upstream release and APT hook tests (cover two enhancements)
+        run: cd tests && python3 -m unittest test_release_auth test_repository test_apt_integration
+      - name: Frontend bundle and upstream frontend tests (cover the panel)
+        run: python3 scripts/build_frontend.py | node --check && node tests/test_frontend.js
+      - name: Installer renders and parses
+        run: python3 dct/installer/render.py "$RUNNER_TEMP/install.sh" && bash -n "$RUNNER_TEMP/install.sh" && cmp "$RUNNER_TEMP/install.sh" dct/installer/install.sh
+      - name: Build a complete test site (throwaway keys)
+        run: dct/tests/build-test-site.sh "$RUNNER_TEMP/testsite" "$TEST_SITE"
+      - name: Built packages verify with release.py
+        run: python3 dct/tests/test_dct.py BuiltPackage --dist "$RUNNER_TEMP/testsite/in/v$(python3 dct/packaging/build.py version)" --key "$RUNNER_TEMP/testsite/keys/dct-release-key.pem" -v
+      - name: Repository signature and install test (Debian 13 container)
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/testsite/site:/site:ro" debian:trixie bash -euc '
+            apt-get update -qq >/dev/null
+            install -m644 /site/dct-archive-keyring.gpg /usr/share/keyrings/dct-archive-keyring.gpg
+            for suite in enhanced original experimental; do
+              printf "Types: deb\nURIs: file:/site/apt\nSuites: %s\nComponents: main\nSigned-By: /usr/share/keyrings/dct-archive-keyring.gpg\n" "$suite" > /etc/apt/sources.list.d/dct.sources
+              apt-get update -o APT::Update::Error-Mode=any -qq
+              apt-cache madison proxmox-betterdockers dct-distribution
+            done
+            apt-get install -y -qq dct-distribution >/dev/null
+            dct-distribution doctor
+            apt-get install -y -qq vim-tiny >/dev/null   # unrelated transactions pass the hooks
+            apt-get purge -y -qq dct-distribution >/dev/null
+            ! ls /etc/apt/sources.list.d/dct.sources /etc/apt/apt.conf.d/79dct-distribution 2>/dev/null'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: test-site, path: '${{ runner.temp }}/testsite/site', retention-days: 7 }
+
+  upstream:
+    name: Upstream Validate checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ inputs.ref }}', persist-credentials: false }
+      # The same commands as upstream's .github/workflows/check.yml.
+      - run: sudo bash scripts/ci-dependencies.sh
+      - run: python3 -m pip install --require-hashes -r requirements-test.txt
+      - run: sudo env PATH=/var/lib/betterdocker-ci/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /var/lib/betterdocker-ci/python/bin/python /var/lib/betterdocker-ci/source/tests/check_release_ci.py
+      - run: sudo env PATH=/var/lib/betterdocker-ci/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /var/lib/betterdocker-ci/python/bin/python /var/lib/betterdocker-ci/source/tests/check_unit.py
+      - run: bash -n install.sh start.sh scripts/docker-install.sh packaging/build-deb.sh
+      - run: bash packaging/build-deb.sh && bash packaging/build-release.sh
+      - run: sudo /var/lib/betterdocker-ci/python/bin/python tests/check_release_artifacts.py
+
+  pve:
+    name: Proxmox VE (${{ matrix.runtime }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [rootless, rootful]
+    outputs:
+      kvm: ${{ steps.kvm.outputs.available }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ inputs.ref }}', persist-credentials: false }
+      - name: Nested virtualization
+        id: kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+          if [ -w /dev/kvm ]; then echo available=true >> "$GITHUB_OUTPUT"; else echo available=false >> "$GITHUB_OUTPUT"; echo '::warning::No KVM on this runner: Proxmox VE integration tests cannot run'; fi
+      - name: QEMU
+        if: steps.kvm.outputs.available == 'true'
+        run: sudo apt-get update -q && sudo apt-get install -y -q qemu-system-x86 qemu-utils cloud-image-utils
+      - name: Week (Proxmox VE image cache key)
+        id: week
+        run: echo "value=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.kvm.outputs.available == 'true'
+        id: cache
+        with:
+          path: ${{ runner.temp }}/vm/image
+          key: pve-image-${{ hashFiles('dct/tests/pve-vm/vm.sh', 'dct/tests/pve-vm/provision.sh') }}-${{ steps.week.outputs.value }}
+      - name: Build Proxmox VE image (Debian 13 + Proxmox VE no-subscription)
+        if: steps.kvm.outputs.available == 'true' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          dct/tests/pve-vm/vm.sh image "$RUNNER_TEMP/vm/image"
+          qemu-img convert -c -O qcow2 "$RUNNER_TEMP/vm/image/pve.qcow2" "$RUNNER_TEMP/vm/image/pve.c.qcow2"
+          mv "$RUNNER_TEMP/vm/image/pve.c.qcow2" "$RUNNER_TEMP/vm/image/pve.qcow2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.kvm.outputs.available == 'true'
+        with: { name: test-site, path: '${{ runner.temp }}/site' }
+      - name: Run scenarios
+        if: steps.kvm.outputs.available == 'true'
+        run: |
+          set -o pipefail
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" > "$RUNNER_TEMP/http.log" 2>&1 &
+          vm=dct/tests/pve-vm/vm.sh; img=$RUNNER_TEMP/vm/image
+          $vm start "$img"
+          $vm ssh "$img" "bash -s $TEST_SITE ${{ matrix.runtime }}" < dct/tests/pve-vm/scenarios.sh 2>&1 | tee "$RUNNER_TEMP/scenarios.log"
+          $vm ssh "$img" 'systemctl reboot' || true
+          sleep 30; $vm wait "$img"
+          $vm ssh "$img" 'bash -s' < dct/tests/pve-vm/after-reboot.sh 2>&1 | tee -a "$RUNNER_TEMP/scenarios.log"
+      - name: Results
+        if: always() && steps.kvm.outputs.available == 'true'
+        run: |
+          grep -E '^(PASS|FAIL) ' "$RUNNER_TEMP/scenarios.log" | tee "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt" || true
+          { echo "### Proxmox VE integration (${{ matrix.runtime }})"; echo; sed 's/^PASS /- ✅ /; s/^FAIL /- ❌ /' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"; } >> "$GITHUB_STEP_SUMMARY"
+          ! grep -q '^FAIL ' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"
+          grep -q '^PASS Interrupted package transaction recovery' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"
+      - name: Collect VM logs
+        if: failure() && steps.kvm.outputs.available == 'true'
+        run: |
+          cp "$RUNNER_TEMP/vm/image/console.log" "$RUNNER_TEMP/console.log" 2>/dev/null || true
+          dct/tests/pve-vm/vm.sh ssh "$RUNNER_TEMP/vm/image" 'journalctl -b --no-pager | tail -400; ls /var/log/dct; cat /var/log/dct/*.log' > "$RUNNER_TEMP/vm-journal.log" 2>&1 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: pve-${{ matrix.runtime }}-logs
+          path: |
+            ${{ runner.temp }}/scenarios.log
+            ${{ runner.temp }}/results-*.txt
+            ${{ runner.temp }}/console.log
+            ${{ runner.temp }}/vm-journal.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+  summary:
+    name: Result
+    needs: [build, upstream, pve]
+    if: always()
+    runs-on: ubuntu-24.04
+    outputs:
+      result: ${{ steps.result.outputs.result }}
+    steps:
+      - id: result
+        run: |
+          if [ "${{ needs.build.result }}" != success ] || [ "${{ needs.upstream.result }}" != success ] || [ "${{ needs.pve.result }}" != success ]; then
+            echo result=failed >> "$GITHUB_OUTPUT"
+          elif [ "${{ needs.pve.outputs.kvm }}" != true ]; then
+            echo result=unavailable >> "$GITHUB_OUTPUT"
+          else
+            echo result=passed >> "$GITHUB_OUTPUT"
+          fi
+
+  promote:
+    name: Promote integration branch
+    needs: summary
+    if: inputs.promote && needs.summary.outputs.result == 'passed' && startsWith(github.ref, 'refs/heads/integration/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, token: '${{ secrets.SYNC_TOKEN || github.token }}' }
+      - name: Fast-forward main and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch origin main
+          git merge-base --is-ancestor origin/main HEAD || { echo 'main moved; the next sync rebuilds the candidate'; exit 1; }
+          git push origin HEAD:main
+          gh workflow run dct-release.yml --ref main -f tested_commit="$(git rev-parse HEAD)" -f tested_run="${{ github.run_id }}"

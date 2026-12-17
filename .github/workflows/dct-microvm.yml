@@ -1,0 +1,65 @@
+name: DCT MicroVM Tests
+# Installs Kata Containers with dct-microvm on a runner with KVM and proves workloads run in
+# their own virtual machine. Records start-up time and memory overhead.
+on:
+  push:
+    branches: [main]
+    paths: ['dct/companions/dct-microvm/**', '.github/workflows/dct-microvm.yml']
+  pull_request:
+    paths: ['dct/companions/dct-microvm/**', '.github/workflows/dct-microvm.yml']
+  schedule:
+    - cron: '7 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          sudo modprobe vhost_vsock || true
+          ls -l /dev/kvm
+      - name: Status before installation (must report unavailable, never pretend)
+        run: |
+          sudo python3 dct/companions/dct-microvm/dct-microvm status --json | tee status.json
+          test "$(jq -r .available status.json)" = false
+      - name: Install Kata Containers through dct-microvm
+        run: sudo python3 dct/companions/dct-microvm/dct-microvm install
+      - name: Hardware isolation
+        run: sudo python3 dct/companions/dct-microvm/dct-microvm test
+      - name: No silent fallback when the runtime is missing
+        run: |
+          ! sudo docker run --rm --runtime kata-missing busybox:1.36 true 2>err.txt
+          cat err.txt
+      - name: Compose with runtime kata
+        run: |
+          mkdir -p c && printf 'services:\n  app:\n    image: busybox:1.36\n    runtime: kata\n    command: ["sh", "-c", "uname -r > /out/kernel"]\n    volumes: ["./out:/out"]\n' > c/compose.yaml
+          (cd c && sudo docker compose up --abort-on-container-exit && test "$(cat out/kernel)" != "$(uname -r)")
+          echo "compose service kernel: $(cat c/out/kernel)"
+      - name: Benchmark
+        run: |
+          sudo docker pull -q busybox:1.36 >/dev/null
+          time_it() { local start end; start=$(date +%s%N); sudo docker run --rm "$@" busybox:1.36 true; end=$(date +%s%N); echo $(( (end - start) / 1000000 )); }
+          runc=$(for i in 1 2 3; do time_it; done | sort -n | sed -n 2p)
+          kata=$(for i in 1 2 3; do time_it --runtime kata; done | sort -n | sed -n 2p)
+          sudo docker run -d --name mem --runtime kata busybox:1.36 sleep 120 >/dev/null; sleep 5
+          rss=$(ps -eo rss,comm | awk '/qemu|cloud-hyperv|firecracker/ {s+=$1} END {print int(s/1024)}')
+          cpu=$( { /usr/bin/time -f %e sudo docker run --rm --runtime kata busybox:1.36 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' ; } 2>&1 | tail -1)
+          cpu_runc=$( { /usr/bin/time -f %e sudo docker run --rm busybox:1.36 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' ; } 2>&1 | tail -1)
+          sudo docker rm -f mem >/dev/null
+          { echo '### MicroVM benchmark (GitHub runner, nested KVM)'; echo
+            echo '| | runc | kata |'; echo '| --- | --- | --- |'
+            echo "| start + exit (median of 3) | ${runc} ms | ${kata} ms |"
+            echo "| CPU loop incl. start | ${cpu_runc} s | ${cpu} s |"
+            echo "| hypervisor RSS for one idle microVM | – | ${rss} MiB |"; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Unregister refuses nothing when unused, keeps other daemon settings
+        run: |
+          sudo python3 dct/companions/dct-microvm/dct-microvm remove
+          ! sudo docker run --rm --runtime kata busybox:1.36 true
+          sudo docker run --rm busybox:1.36 true
