@@ -1,0 +1,6 @@
+// Installed by dct-distribution. Lets APT install unmodified upstream Dockers for PVE
+// packages from the DCT Original channel: their signed upstream release metadata is
+// verified and staged for upstream's own preinst check, as upstream's release.py does.
+DPkg::Pre-Install-Pkgs { "/usr/sbin/dct-distribution apt-stage"; };
+DPkg::Tools::Options::/usr/sbin/dct-distribution::Version "2";
+DPkg::Post-Invoke { "if [ -x /usr/sbin/dct-distribution ]; then /usr/sbin/dct-distribution apt-cleanup || true; fi"; };

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    configure)
+        # Upgrades move to the newly pinned Kata release when it was installed before.
+        if [ -f /var/lib/dct-microvm/installed.json ]; then
+            /usr/sbin/dct-microvm install || echo 'WARNING: dct-microvm could not update Kata Containers; the previous version stays in use. Run: dct-microvm install' >&2
+        else
+            echo 'dct-microvm: run "dct-microvm status" and then "dct-microvm install" to enable microVM workloads.'
+        fi ;;
+esac

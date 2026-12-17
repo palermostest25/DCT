@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    purge)
+        rm -f /etc/apt/sources.list.d/dct.sources /etc/apt/preferences.d/dct /etc/apt/apt.conf.d/79dct-distribution
+        rm -f /etc/betterdocker/trusted-keys.d/dct.pem /etc/betterdocker/trusted-keys.d/dct.sha256
+        rmdir /etc/betterdocker/trusted-keys.d 2>/dev/null || true
+        rm -rf /etc/dct /var/log/dct /var/lib/betterdocker/installer/deb-authorization
+        # upstream's /etc/betterdocker/release-key.pem stays: upstream's installer uses the same pinned key.
+        ;;
+esac

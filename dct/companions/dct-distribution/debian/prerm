@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    remove)
+        # The APT hook names this package's program: remove it with the program.
+        rm -f /etc/apt/apt.conf.d/79dct-distribution ;;
+esac

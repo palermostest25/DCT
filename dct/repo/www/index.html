@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DCT Status</title>
+<meta name="description" content="Live status of the DCT distribution of Dockers for PVE: releases, channels, upstream synchronisation and integration tests.">
+<link rel="stylesheet" href="status.css">
+</head>
+<body>
+<main>
+  <header>
+    <span class="logo" aria-hidden="true"></span>
+    <div>
+      <h1>DCT status</h1>
+      <p class="lead">Docker containers in Proxmox VE. Easier updates. Optional stronger isolation.</p>
+    </div>
+  </header>
+
+  <section class="install">
+    <h2>Install or switch back to enhanced</h2>
+    <pre><code id="command">curl -fsSL <span data-site></span>/install.sh | bash</code></pre>
+    <p>Then update from Proxmox VE: <b>Node → Updates → Refresh → Upgrade</b>. Add <code>-s -- --dry-run</code> to preview.</p>
+  </section>
+
+  <section>
+    <h2>Channels</h2>
+    <div class="cards" id="channels"></div>
+  </section>
+
+  <section>
+    <h2>Automation</h2>
+    <dl id="automation"></dl>
+    <p class="muted" id="generated"></p>
+  </section>
+
+  <section>
+    <h2>Recent releases</h2>
+    <ul id="releases" class="releases"></ul>
+  </section>
+
+  <footer>
+    <a id="project">Project</a> · <a href="https://github.com/GDLev/Dockers-for-PVE">Upstream: GDLev/Dockers-for-PVE</a> ·
+    <a href="dct-archive-keyring.asc">Repository key</a> · <a href="status.json">status.json</a>
+    <p class="muted">DCT is an independent distribution of Dockers for PVE. The Original channel mirrors unmodified upstream packages and is not an official upstream repository. Not affiliated with Proxmox Server Solutions GmbH.</p>
+  </footer>
+</main>
+<script src="status.js"></script>
+</body>
+</html>

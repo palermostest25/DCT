@@ -1,0 +1,6 @@
+{
+  "version": "4.4.0",
+  "url": "https://github.com/kata-containers/kata-containers/releases/download/4.4.0/kata-static-4.4.0-amd64.tar.zst",
+  "sha256": "ccbc0cbc591089d0c57012b78da64b23ef43e0bac0f869dc7bfebe8588c33986",
+  "trust": "Kata Containers does not sign its static release tarballs. The SHA-256 above is GitHub's digest of the release asset, recorded when this version was reviewed; dct-microvm refuses any other bytes."
+}

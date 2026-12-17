@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 64" role="img" aria-label="DCT">
+  <g fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round">
+    <path d="M8 20 32 8l24 12v24L32 56 8 44z"/>
+    <path d="M8 20l24 12 24-12M32 32v24" opacity=".55"/>
+  </g>
+  <text x="72" y="45" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="38" font-weight="700" letter-spacing="2" fill="currentColor">DCT</text>
+</svg>

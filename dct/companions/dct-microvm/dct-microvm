@@ -1,0 +1,221 @@
+#!/usr/bin/python3
+"""dct-microvm: hardware-isolated DCT workloads with Kata Containers.
+
+  dct-microvm status [--json]   what this node supports and whether the runtime is ready
+  dct-microvm install           download the pinned Kata release, verify it, register runtime "kata"
+  dct-microvm remove            unregister the runtime (refused while DCTs use it) and delete /opt/kata
+  dct-microvm test              start a throwaway microVM and prove it runs its own kernel
+
+A DCT service uses the microVM runtime with "runtime: kata" in its Compose file (Standard
+security policy, rootful runtime). Docker refuses to start such a service when the runtime is
+unavailable: there is never a silent fallback to an ordinary container.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+PINNED = json.loads(Path('/usr/share/dct-microvm/kata.json').read_text()) if Path('/usr/share/dct-microvm/kata.json').exists() else \
+    json.loads((Path(__file__).resolve().parent / 'kata.json').read_text())
+KATA = Path('/opt/kata')
+DAEMON = Path('/etc/docker/daemon.json')
+RUNTIME = 'kata'
+SHIM = Path('/usr/local/bin/containerd-shim-kata-v2')
+PROJECTS = Path('/var/lib/betterdocker/projects')
+STATE = Path('/var/lib/dct-microvm/installed.json')
+
+
+def run(args, **kwargs):
+    kwargs.setdefault('capture_output', True); kwargs.setdefault('text', True)
+    return subprocess.run(args, **kwargs)
+
+
+def runtime_mode():
+    try:
+        return json.loads(Path('/etc/betterdocker/runtime.json').read_text()).get('mode', 'rootful')
+    except (OSError, ValueError):
+        return None
+
+
+def checks():
+    cpu = Path('/proc/cpuinfo').read_text() if Path('/proc/cpuinfo').exists() else ''
+    result = {
+        'architecture': platform.machine(),
+        'cpu_virtualization': bool(re.search(r'^flags\s*:.*\b(vmx|svm)\b', cpu, re.M)),
+        'kvm': os.path.exists('/dev/kvm') and os.access('/dev/kvm', os.R_OK | os.W_OK),
+        'vhost_vsock': os.path.exists('/dev/vhost-vsock') or run(['modprobe', '-n', 'vhost_vsock']).returncode == 0,
+        'docker_runtime_mode': runtime_mode(),
+        'kata_installed': installed_version(),
+        'kata_pinned': PINNED['version'],
+        'runtime_registered': registered(),
+    }
+    reasons = []
+    if result['architecture'] != 'x86_64':
+        reasons.append('only x86_64 nodes are supported')
+    if not result['cpu_virtualization']:
+        reasons.append('the CPU does not expose VT-x/AMD-V (enable it in firmware, or nested virtualization for a VM)')
+    if not result['kvm']:
+        reasons.append('/dev/kvm is not available')
+    if result['docker_runtime_mode'] == 'rootless':
+        reasons.append('this node uses rootless Docker; Kata Containers needs the rootful runtime')
+    if not result['kata_installed']:
+        reasons.append('Kata Containers is not installed: run dct-microvm install')
+    elif not result['runtime_registered']:
+        reasons.append('the "kata" Docker runtime is not registered: run dct-microvm install')
+    result['available'] = not reasons
+    result['reason'] = '; '.join(reasons) if reasons else f'runtime "{RUNTIME}" (Kata Containers {result["kata_installed"]})'
+    result['runtime'] = RUNTIME if not reasons else None
+    return result
+
+
+def installed_version():
+    try:
+        return json.loads(STATE.read_text())['version']
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def registered():
+    try:
+        config = json.loads(DAEMON.read_text())
+    except (OSError, ValueError):
+        return False
+    return config.get('runtimes', {}).get(RUNTIME, {}).get('runtimeType') == 'io.containerd.kata.v2' and SHIM.exists()
+
+
+def workloads():
+    found = []
+    if PROJECTS.exists():
+        for project in PROJECTS.iterdir():
+            text = ''
+            for name in ('compose.source.yaml', 'compose.runtime.json'):
+                try:
+                    text += (project / name).read_text()
+                except OSError:
+                    pass
+            if re.search(r'(runtime:\s*["\']?kata\b|"runtime"\s*:\s*"kata")', text):
+                found.append(project.name)
+    return sorted(found)
+
+
+def write_daemon(update):
+    DAEMON.parent.mkdir(parents=True, exist_ok=True)
+    original = DAEMON.read_text() if DAEMON.exists() else '{}'
+    config = json.loads(original or '{}')
+    update(config)
+    if DAEMON.exists():
+        shutil.copy2(DAEMON, DAEMON.with_name('daemon.json.dct-microvm-backup'))
+    fd, temporary = tempfile.mkstemp(dir=DAEMON.parent)
+    with os.fdopen(fd, 'w') as handle:
+        json.dump(config, handle, indent=2); handle.write('\n')
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, DAEMON)
+    # Runtimes are a reloadable daemon option: SIGHUP, no restart of running containers.
+    if run(['systemctl', 'is-active', '--quiet', 'docker']).returncode == 0:
+        result = run(['systemctl', 'reload', 'docker'])
+        if result.returncode:
+            raise SystemExit('Docker did not accept the new runtime configuration: ' + result.stderr.strip())
+
+
+def install():
+    if os.geteuid():
+        raise SystemExit('Run as root.')
+    state = checks()
+    blocking = [r for r in state['reason'].split('; ') if 'dct-microvm install' not in r] if not state['available'] else []
+    if blocking and blocking != ['']:
+        raise SystemExit('This node cannot run microVM workloads: ' + '; '.join(blocking))
+    if installed_version() != PINNED['version']:
+        with tempfile.TemporaryDirectory(prefix='dct-microvm-', dir='/var/tmp') as folder:
+            archive = Path(folder) / 'kata.tar.zst'
+            print(f'Downloading Kata Containers {PINNED["version"]} (about 1 GB)…', flush=True)
+            subprocess.run(['curl', '--proto', '=https', '--fail', '--location', '--retry', '5', '--silent', '--show-error',
+                            '-o', str(archive), PINNED['url']], check=True)
+            with archive.open('rb') as handle:
+                if hashlib.file_digest(handle, 'sha256').hexdigest() != PINNED['sha256']:
+                    raise SystemExit('Kata Containers download does not match the pinned SHA-256; nothing was installed.')
+            staging = Path(folder) / 'root'
+            staging.mkdir()
+            subprocess.run(['tar', '--zstd', '-xf', str(archive), '-C', str(staging), '--no-same-owner'], check=True)
+            source = staging / 'opt/kata'
+            if not (source / 'bin/containerd-shim-kata-v2').exists():
+                raise SystemExit('Unexpected Kata Containers archive layout; nothing was installed.')
+            previous = KATA.with_name('kata.previous')
+            if previous.exists():
+                shutil.rmtree(previous)
+            if KATA.exists():
+                KATA.rename(previous)
+            shutil.move(str(source), KATA)
+            if previous.exists():
+                shutil.rmtree(previous)
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps({'version': PINNED['version'], 'sha256': PINNED['sha256']}) + '\n')
+    if SHIM.is_symlink() or not SHIM.exists():
+        SHIM.unlink(missing_ok=True)
+        SHIM.symlink_to(KATA / 'bin/containerd-shim-kata-v2')
+    write_daemon(lambda config: config.setdefault('runtimes', {}).__setitem__(RUNTIME, {'runtimeType': 'io.containerd.kata.v2'}))
+    print(f'Kata Containers {PINNED["version"]} is ready. Use "runtime: kata" in a DCT Compose service (Standard policy).')
+
+
+def remove(purge=True):
+    used = workloads()
+    if used:
+        raise SystemExit('These DCTs use the microVM runtime: ' + ', '.join(used) + '. Change their services first; nothing was removed.')
+    if DAEMON.exists():
+        write_daemon(lambda config: config.get('runtimes', {}).pop(RUNTIME, None) if 'runtimes' in config else None)
+    if SHIM.is_symlink():
+        SHIM.unlink()
+    if purge:
+        shutil.rmtree(KATA, ignore_errors=True)
+        STATE.unlink(missing_ok=True)
+
+
+def selftest():
+    state = checks()
+    if not state['available']:
+        raise SystemExit('Not available: ' + state['reason'])
+    host = platform.release()
+    result = run(['docker', 'run', '--rm', '--runtime', RUNTIME, 'busybox:1.36', 'uname', '-r'], timeout=300)
+    if result.returncode:
+        raise SystemExit('MicroVM start failed: ' + result.stderr.strip())
+    guest = result.stdout.strip()
+    if guest == host:
+        raise SystemExit(f'The container reported the host kernel ({host}); it is not hardware-isolated.')
+    print(f'OK: microVM kernel {guest}, host kernel {host}.')
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='dct-microvm', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('status').add_argument('--json', action='store_true')
+    sub.add_parser('install'); sub.add_parser('remove'); sub.add_parser('test')
+    sub.add_parser('unregister', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.command == 'status':
+        state = checks()
+        if args.json:
+            print(json.dumps(state, indent=2))
+        else:
+            for key, value in state.items():
+                print(f'{key:22} {value}')
+    elif args.command == 'install':
+        install()
+    elif args.command == 'remove':
+        remove()
+    elif args.command == 'unregister':
+        remove(purge=False)
+    elif args.command == 'test':
+        selftest()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f'{" ".join(map(str, error.cmd))} failed with exit code {error.returncode}')

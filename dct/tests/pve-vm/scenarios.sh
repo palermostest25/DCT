@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Integration scenarios, run as root inside a disposable Proxmox VE VM.
+#   scenarios.sh SITE_URL RUNTIME
+# Each step prints "PASS <name>" or stops with "FAIL <name>". The runner collects the log.
+set -Eeuo pipefail
+SITE=$1 RUNTIME=${2:-rootless}
+NODE=$(hostname -s)
+VMID=150
+export DEBIAN_FRONTEND=noninteractive
+step() { echo; echo "=== $*"; CURRENT="$*"; }
+pass() { echo "PASS $CURRENT"; }
+trap 'echo "FAIL ${CURRENT:-setup} (line $LINENO)"' ERR
+
+version() { dpkg-query -W -f='${Version}' proxmox-betterdockers; }
+wait_task() {
+    local upid=$1
+    for _ in $(seq 1 360); do
+        local status; status=$(pvesh get "/nodes/$NODE/tasks/$upid/status" --output-format json)
+        if [[ $(jq -r .status <<<"$status") == stopped ]]; then
+            pvesh get "/nodes/$NODE/tasks/$upid/log" --limit 1000 --output-format json | jq -r '.[].t' | tail -60
+            [[ $(jq -r .exitstatus <<<"$status") == OK ]] || { echo "task failed: $(jq -r .exitstatus <<<"$status")"; return 1; }
+            return 0
+        fi
+        sleep 5
+    done
+    echo "task timed out: $upid"; return 1
+}
+guests() { dct list --output-format json | jq -c '[.[] | {vmid, status}] | sort_by(.vmid)'; }
+integration_current() { python3 /usr/local/lib/betterdocker/patch.py status; systemctl is-active --quiet pveproxy pvedaemon; }
+
+apt-get install -y -q jq >/dev/null
+echo "Proxmox VE: $(pveversion)  kernel: $(uname -r)  runtime: $RUNTIME"
+
+step "Fresh installation from the Original channel ($RUNTIME)"
+curl -fsSL "$SITE/install.sh" | DCT_REPOSITORY="$SITE/apt" bash -s -- --channel=original --runtime="$RUNTIME" --yes
+[[ $(version) != *+dct* ]]
+dct-distribution status
+integration_current
+pvesh get "/nodes/$NODE/docker" --diagnostics 1 --output-format json | jq -c '.[0] | {addon, runtime, integration}'
+pass
+
+step 'Create and start a DCT workload'
+deployment=$(jq -nc --arg c "$(printf 'services:\n  web:\n    image: busybox:1.36\n    command: ["sh", "-c", "mkdir -p /data && echo dct > /data/marker && exec httpd -f -p 8080 -h /data"]\n')" \
+    --argjson id $VMID '{vmid: $id, name: "dct-smoke", mode: "compose", compose: $c, bridge: "vmbr0", ipv4mode: "none"}')
+wait_task "$(pvesh create "/nodes/$NODE/docker" --deployment "$deployment" --start 1 --output-format json | jq -r .)"
+for _ in $(seq 1 30); do [[ $(guests) == *'"running"'* ]] && break; sleep 5; done
+BEFORE=$(guests); echo "guests: $BEFORE"
+[[ $BEFORE == *'"running"'* ]]
+pass
+
+step 'Proxmox VE Updates window lists the enhanced package'
+dct-distribution channel enhanced
+pvesh create "/nodes/$NODE/apt/update" --output-format json | jq -r . > /tmp/upid
+wait_task "$(cat /tmp/upid)"
+pvesh get "/nodes/$NODE/apt/update" --output-format json | jq -r '.[] | "\(.Package) \(.OldVersion) -> \(.Version)"' | tee /tmp/updates
+grep -q '^proxmox-betterdockers .* -> .*+dct' /tmp/updates
+pass
+
+step 'Upgrade as the Upgrade button does (apt-get dist-upgrade)'
+apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade
+[[ $(version) == *+dct* ]]
+integration_current
+[[ $(guests) == "$BEFORE" ]]
+pvesh get "/nodes/$NODE/docker/distribution" --output-format json | jq -c '{distribution, installed, channel, compatibility}'
+pass
+
+step 'Switch to Original DCT through the Proxmox VE API (the panel button)'
+plan=$(pvesh get "/nodes/$NODE/docker/distribution/plan" --target original --output-format json)
+jq . <<<"$plan"
+[[ $(jq -r .ready <<<"$plan") == true ]]
+wait_task "$(pvesh create "/nodes/$NODE/docker/distribution/switch" --target original --plan "$(jq -r .plan_id <<<"$plan")" --output-format json | jq -r .)"
+[[ $(version) != *+dct* ]]
+integration_current
+[[ $(guests) == "$BEFORE" ]]
+pass
+
+step 'A stale plan is refused'
+if pvesh get "/nodes/$NODE/docker/distribution/plan" --target original >/dev/null 2>&1; then
+    echo 'plan endpoint should be gone with the original build'; false
+fi
+pass
+
+step 'Switch back to enhanced with the one-line installer'
+curl -fsSL "$SITE/install.sh" | DCT_REPOSITORY="$SITE/apt" bash -s -- --channel=enhanced --yes
+[[ $(version) == *+dct* ]]
+integration_current
+[[ $(guests) == "$BEFORE" ]]
+pass
+
+step 'Installer is idempotent and has a dry run'
+curl -fsSL "$SITE/install.sh" | DCT_REPOSITORY="$SITE/apt" bash -s -- --dry-run | tee /tmp/dry
+grep -q 'Dry run: nothing was changed' /tmp/dry
+curl -fsSL "$SITE/install.sh" | DCT_REPOSITORY="$SITE/apt" bash -s -- --yes
+[[ $(version) == *+dct* ]]
+dct-distribution doctor
+pass
+
+step 'Reboot persistence'
+touch /root/.dct-before-reboot
+echo REBOOT

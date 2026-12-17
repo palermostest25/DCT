@@ -1,0 +1,69 @@
+{
+  "format": 1,
+  "description": "DCT changes on top of GDLev/Dockers-for-PVE. Each entry is independent: remove its files and revert its commits to drop it. 'verify' patterns must all be present after every upstream integration; 'upstream_equivalent' patterns found in pure upstream source mean upstream may now provide the feature.",
+  "enhancements": [
+    {
+      "name": "multi-key-release-trust",
+      "purpose": "Let release.py accept release metadata signed by additional pinned keys (/etc/betterdocker/trusted-keys.d) when it names a downstream distribution and revision, so DCT builds verify like upstream builds while upstream's key stays trusted.",
+      "upstream_versions": ">=0.20.3",
+      "files": ["scripts/release.py"],
+      "verify": [
+        ["scripts/release.py", "EXTRA_KEYS = CONTROL / 'trusted-keys.d'"],
+        ["scripts/release.py", "def downstream_revision(metadata):"]
+      ],
+      "upstream_equivalent": [["scripts/release.py", "trusted-keys"]],
+      "tests": ["dct/tests/test_dct.py:MultiKeyTrust", "tests/test_release_auth.py"],
+      "depends": [],
+      "accepted_upstream": false
+    },
+    {
+      "name": "transaction-aware-upgrade-guard",
+      "purpose": "apt-guard.py: when an APT transaction upgrades pve-manager and Dockers for PVE together, judge support by the incoming Dockers for PVE release (read as data, never executed) instead of refusing because the installed one is older.",
+      "upstream_versions": ">=0.20.3",
+      "files": ["scripts/apt-guard.py"],
+      "verify": [["scripts/apt-guard.py", "def incoming_minimums(archive):"]],
+      "upstream_equivalent": [["scripts/apt-guard.py", "proxmox-betterdockers'"]],
+      "tests": ["dct/tests/test_dct.py:TransactionGuard", "tests/test_apt_integration.py"],
+      "depends": [],
+      "accepted_upstream": false
+    },
+    {
+      "name": "distribution-panel",
+      "purpose": "Node > DCT panel in the Proxmox VE interface: distribution, versions, channel, compatibility, runtimes, and the reviewed Switch to Original DCT action. API from the dct-distribution package.",
+      "upstream_versions": ">=0.20.3",
+      "files": ["frontend/dct-distribution.js", "frontend/sources.json", "backend/PVE/API2/BetterDocker.pm"],
+      "verify": [
+        ["frontend/sources.json", "\"dct-distribution.js\""],
+        ["frontend/dct-distribution.js", "Switch to Original DCT"],
+        ["backend/PVE/API2/BetterDocker.pm", "require PVE::API2::DCTDistribution"]
+      ],
+      "upstream_equivalent": [],
+      "tests": ["tests/test_frontend.js", "dct/tests/pve-vm/scenarios.sh"],
+      "depends": ["multi-key-release-trust"],
+      "accepted_upstream": false
+    },
+    {
+      "name": "apt-delivery",
+      "purpose": "Build the enhanced package for the signed DCT APT repository: downstream version, Pre-Depends on dct-distribution, an APT-authenticated preinst. Upstream's build-deb.sh runs unchanged; dct/packaging/build.py adapts its output.",
+      "upstream_versions": ">=0.20.3",
+      "files": ["dct/packaging/build.py", "dct/companions/dct-distribution/"],
+      "verify": [["packaging/build-deb.sh", "Package: proxmox-betterdockers"], ["packaging/build-deb.sh", "cat > \"$BUILD_DIR/DEBIAN/preinst\""]],
+      "upstream_equivalent": [["README.md", "apt install proxmox-betterdockers"]],
+      "tests": ["dct/tests/test_dct.py:BuiltPackage", "dct/tests/pve-vm/scenarios.sh"],
+      "depends": ["multi-key-release-trust"],
+      "accepted_upstream": false
+    },
+    {
+      "name": "microvm-runtime",
+      "purpose": "Optional dct-microvm package: registers Kata Containers as a Docker runtime on rootful nodes with KVM, used per workload through Compose 'runtime: kata' (already accepted by upstream's Standard policy).",
+      "upstream_versions": ">=0.20.3",
+      "files": ["dct/companions/dct-microvm/"],
+      "verify": [["scripts/dctlib/hardening.py", "'runtime'"]],
+      "upstream_equivalent": [["scripts/dctlib/deployment.py", "kata"]],
+      "tests": [".github/workflows/dct-microvm.yml"],
+      "depends": [],
+      "accepted_upstream": false,
+      "experimental": true
+    }
+  ]
+}

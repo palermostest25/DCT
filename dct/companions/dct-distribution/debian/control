@@ -1,0 +1,15 @@
+Package: dct-distribution
+Version: @VERSION@
+Architecture: all
+Maintainer: @MAINTAINER@
+Homepage: @HOMEPAGE@
+Section: admin
+Priority: optional
+Depends: python3, openssl, apt (>= 2.6), gpg | sqv, systemd
+Description: DCT distribution management for Dockers for PVE
+ Configures the signed DCT APT repository and its update channels
+ (enhanced, original, experimental), the release-signing trust used by
+ Dockers for PVE, and the "dct-distribution" command and Proxmox VE panel API
+ for switching between the enhanced and the original upstream packages.
+ .
+ DCT is independent of Dockers for PVE upstream and of Proxmox Server Solutions.

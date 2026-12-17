@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    purge) rm -rf /opt/kata /var/lib/dct-microvm; rm -f /etc/docker/daemon.json.dct-microvm-backup ;;
+esac

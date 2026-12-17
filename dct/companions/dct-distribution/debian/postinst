@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    configure)
+        /usr/sbin/dct-distribution configure
+        install -m 0644 /usr/share/dct/apt.conf /etc/apt/apt.conf.d/79dct-distribution
+        # Load the panel API into running PVE services (a graceful reload).
+        for service in pvedaemon pveproxy; do
+            if systemctl is-active --quiet "$service" 2>/dev/null; then systemctl reload-or-restart "$service" || true; fi
+        done ;;
+esac

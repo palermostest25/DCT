@@ -1,0 +1,190 @@
+"""DCT enhancement tests that run without Proxmox VE.
+
+Usage: python3 dct/tests/test_dct.py [--dist DIR --key PUBLIC_KEY]
+With --dist, the built enhanced package is checked against release.py as installed.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import release  # noqa: E402
+
+loader = importlib.machinery.SourceFileLoader('dct_distribution', str(ROOT / 'dct/companions/dct-distribution/lib/dct_distribution.py'))
+spec = importlib.util.spec_from_loader('dct_distribution', loader)
+dist = importlib.util.module_from_spec(spec)
+loader.exec_module(dist)
+guard_spec = importlib.util.spec_from_file_location('apt_guard', ROOT / 'scripts/apt-guard.py')
+guard = importlib.util.module_from_spec(guard_spec)
+guard_spec.loader.exec_module(guard)
+ARGS = None
+
+
+def keypair(folder, bits=3072):
+    private, public = Path(folder) / 'private.pem', Path(folder) / 'public.pem'
+    subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', f'rsa_keygen_bits:{bits}', '-out', str(private)], check=True, capture_output=True)
+    subprocess.run(['openssl', 'pkey', '-in', str(private), '-pubout', '-out', str(public)], check=True, capture_output=True)
+    return private, public
+
+
+class Versions(unittest.TestCase):
+    def test_distribution_from_version(self):
+        self.assertEqual(dist.distribution_of('0.20.3'), 'original')
+        self.assertEqual(dist.distribution_of('0.20.3+dct1'), 'enhanced')
+        self.assertEqual(dist.distribution_of('0.20.4+dct1~exp12'), 'experimental')
+        self.assertEqual(dist.upstream_of('0.20.4+dct2'), '0.20.4')
+
+    def test_debian_ordering(self):
+        # original < experimental candidate < enhanced release < next upstream
+        ordered = ['0.20.3', '0.20.3+dct1~exp4', '0.20.3+dct1', '0.20.3+dct2', '0.20.4', '0.20.4+dct1']
+        for low, high in zip(ordered, ordered[1:]):
+            self.assertEqual(subprocess.run(['dpkg', '--compare-versions', low, 'lt', high]).returncode, 0, (low, high))
+
+
+class Channels(unittest.TestCase):
+    def test_sources_use_deb822_and_signed_by(self):
+        with mock.patch.object(dist, 'defaults', return_value={'repository': 'https://example.test/DCT/apt', 'origin_host': 'example.test'}):
+            text = dist.sources_text('original')
+            self.assertIn('Suites: original\n', text)
+            self.assertIn('Signed-By: /usr/share/keyrings/dct-archive-keyring.gpg', text)
+            self.assertIn('Suites: enhanced experimental', dist.sources_text('experimental'))
+            self.assertNotIn('Pin-Priority: 1', dist.preferences_text('enhanced').replace('Pin-Priority: 900', ''))
+            with self.assertRaises(ValueError):
+                dist.sources_text('nightly; rm -rf /')
+
+    def test_hook_protocol(self):
+        lines = ['VERSION 2', 'APT::Architecture=amd64', '', 'proxmox-betterdockers 0.20.3+dct1 > 0.20.3 /var/cache/apt/archives/p_0.20.3_all.deb',
+                 'vim 1 < 2 /var/cache/apt/archives/vim.deb', 'old 1 > - **REMOVE**']
+        self.assertEqual(dist.planned_archives(lines)[0], ('proxmox-betterdockers', '0.20.3', '/var/cache/apt/archives/p_0.20.3_all.deb'))
+        self.assertEqual(len(dist.planned_archives(lines)), 2)
+
+    def test_enhanced_packages_need_no_staging(self):
+        lines = ['VERSION 2', '', 'proxmox-betterdockers - < 0.20.3+dct1 /x.deb']
+        with mock.patch.object(dist, 'verify_upstream') as verify, mock.patch.object(dist, 'cleanup_authorization'):
+            dist.stage_authorization(lines)
+            verify.assert_not_called()
+
+    def test_microvm_workloads_block_original(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder) / ('a' * 32)
+            project.mkdir()
+            (project / 'compose.source.yaml').write_text('services:\n  app:\n    image: nginx\n    runtime: kata\n')
+            (Path(folder) / ('b' * 32)).mkdir()
+            with mock.patch.object(dist, 'PROJECTS', Path(folder)):
+                self.assertEqual(dist.microvm_workloads(), ['a' * 32])
+
+    def test_requirements_parsed_without_execution(self):
+        self.assertTrue(dist.supports(dist.requirements_from(ROOT), 'pve-manager/9.3.1/abc'))
+        self.assertFalse(dist.supports({(9, 3): (9, 3, 1)}, 'pve-manager/9.4.0/abc'))
+
+
+class MultiKeyTrust(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        folder = Path(self.temp.name)
+        (folder / 'up').mkdir(); (folder / 'dct').mkdir()
+        self.up_private, self.up_public = keypair(folder / 'up', 2048)
+        self.dct_private, self.dct_public = keypair(folder / 'dct', 2048)
+        self.extra = [(self.dct_public, release.fingerprint(self.dct_public))]
+        self.manifest, self.signature = folder / 'RELEASE.json', folder / 'RELEASE.sig'
+
+    def write(self, metadata, key):
+        self.manifest.write_text(json.dumps(metadata))
+        subprocess.run(['openssl', 'dgst', '-sha256', '-sign', str(key), '-out', str(self.signature), str(self.manifest)], check=True)
+
+    def read(self):
+        return release.read_manifest(self.manifest, self.signature, self.up_public, release.fingerprint(self.up_public), extra=self.extra)
+
+    def downstream(self, revision=1):
+        return {'format': 1, 'version': '0.20.3', 'source': {'a': 'a' * 64}, 'artifacts': {'dct-source.tar.gz': 'b' * 64},
+                'downstream': {'name': 'dct', 'revision': revision}}
+
+    def test_extra_key_accepts_downstream_metadata(self):
+        self.write(self.downstream(), self.dct_private)
+        self.assertEqual(release.downstream_revision(self.read()), 1)
+
+    def test_upstream_key_cannot_carry_downstream_field(self):
+        self.write(self.downstream(), self.up_private)
+        with self.assertRaisesRegex(ValueError, 'Unsupported'):
+            self.read()
+
+    def test_extra_key_requires_downstream_identity(self):
+        metadata = self.downstream(); del metadata['downstream']
+        self.write(metadata, self.dct_private)
+        with self.assertRaisesRegex(ValueError, 'Unsupported'):
+            self.read()
+
+    def test_unknown_key_rejected(self):
+        self.write(self.downstream(), self.dct_private)
+        with self.assertRaises(subprocess.CalledProcessError):
+            release.read_manifest(self.manifest, self.signature, self.up_public, release.fingerprint(self.up_public), extra=[])
+
+    def test_revision_ordering(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / 'state.json'
+            state.write_text(json.dumps({'version': '0.20.3', 'revision': 2, 'manifest_sha256': 'x'}))
+            with mock.patch.object(release, 'protected'):
+                release.check_version(self.downstream(3), state=state, manifest_digest='y')
+                with self.assertRaisesRegex(ValueError, 'Downgrade'):
+                    release.check_version(self.downstream(1), state=state, manifest_digest='y')
+                upstream = {'format': 1, 'version': '0.20.3'}
+                with self.assertRaisesRegex(ValueError, 'Downgrade'):
+                    release.check_version(upstream, state=state, manifest_digest='y')
+                release.check_version(upstream, True, state=state, manifest_digest='y')
+                release.check_version({'version': '0.20.4'}, state=state, manifest_digest='y')
+
+
+class TransactionGuard(unittest.TestCase):
+    def test_incoming_release_supports_target(self):
+        self.assertTrue(guard.supported_by({(9, 4): (9, 4, 0)}, '9.4.1'))
+        self.assertFalse(guard.supported_by({(9, 3): (9, 3, 1)}, '9.4.1'))
+        lines = ['VERSION 2', '', 'pve-manager 9.3.1 < 9.4.1 /a.deb', 'proxmox-betterdockers 0.20.3 < 0.21.0 /b.deb']
+        self.assertEqual(guard.planned(lines, 'proxmox-betterdockers'), ('0.21.0', '/b.deb'))
+
+
+class BuiltPackage(unittest.TestCase):
+    """Checks on the exact package bytes produced by dct/packaging/build.py."""
+
+    def setUp(self):
+        if not ARGS or not ARGS.dist:
+            self.skipTest('no --dist')
+        self.dist = Path(ARGS.dist)
+        self.deb = next(self.dist.glob('proxmox-betterdockers_*+dct*_all.deb'))
+
+    def test_payload_verifies_with_release_py(self):
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(['dpkg-deb', '-x', str(self.deb), folder], check=True)
+            root = Path(folder) / 'opt/betterdocker'
+            key, upstream = Path(ARGS.key), ROOT / 'dct/keys/upstream-release-key.pem'
+            # As installed: release-key.pem is upstream's, the DCT key is in trusted-keys.d.
+            metadata = release.read_manifest(root / '.release.json', root / '.release.sig', upstream,
+                                             release.fingerprint(upstream), extra=[(key, release.fingerprint(key))])
+            self.assertIn('downstream', metadata)
+            release.verify_tree(root, metadata, tuple(n for n in release.SOURCE_PATHS if (root / n).exists()))
+
+    def test_control(self):
+        fields = subprocess.run(['dpkg-deb', '-f', str(self.deb), 'Version', 'Pre-Depends', 'Depends'], capture_output=True, text=True, check=True).stdout
+        self.assertIn('+dct', fields)
+        self.assertIn('Pre-Depends: dct-distribution', fields)
+        self.assertNotIn('pve-manager (<<', fields)
+
+    def test_panel_and_api_in_payload(self):
+        listing = subprocess.run(['dpkg-deb', '-c', str(self.deb)], capture_output=True, text=True, check=True).stdout
+        self.assertIn('frontend/dct-distribution.js', listing)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--dist'); parser.add_argument('--key')
+    ARGS, rest = parser.parse_known_args()
+    unittest.main(argv=[sys.argv[0], *rest])

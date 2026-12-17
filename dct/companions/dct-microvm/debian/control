@@ -1,0 +1,17 @@
+Package: dct-microvm
+Version: @VERSION@
+Architecture: amd64
+Maintainer: @MAINTAINER@
+Homepage: @HOMEPAGE@
+Section: admin
+Priority: optional
+Depends: python3, curl, zstd, tar
+Recommends: dct-distribution
+Description: Hardware-isolated DCT workloads with Kata Containers (experimental)
+ Registers Kata Containers as the "kata" Docker runtime on rootful Dockers for
+ PVE nodes with KVM, so a DCT service can run inside its own lightweight virtual
+ machine ("runtime: kata" in Compose). Kata Containers itself is downloaded by
+ "dct-microvm install" from its official release and checked against a pinned
+ SHA-256; package updates move the pin after review and testing.
+ .
+ Experimental: see the DCT microVM documentation for supported features.
