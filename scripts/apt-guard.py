@@ -16,8 +16,8 @@ OVERRIDE = 'BETTERDOCKER_ALLOW_UNSUPPORTED_PVE'
 PVE_CONFIG = '/etc/pve'
 
 
-def planned_pve_manager(lines):
-    """Return the pve-manager version APT is about to install, or None."""
+def planned(lines, package):
+    """Return (version, archive) APT is about to install for package, or None."""
     lines = iter(lines)
     if next(lines, '').strip() != 'VERSION 2':
         return None
@@ -26,18 +26,62 @@ def planned_pve_manager(lines):
             break
     for line in lines:
         fields = line.split()
-        if len(fields) >= 5 and fields[0] == 'pve-manager' and fields[3] != '-' and fields[4] != '**REMOVE**':
-            return fields[3]
+        if len(fields) >= 5 and fields[0] == package and fields[3] != '-' and fields[4] != '**REMOVE**':
+            return fields[3], fields[4]
     return None
 
 
+def planned_pve_manager(lines):
+    """Return the pve-manager version APT is about to install, or None."""
+    result = planned(lines, 'pve-manager')
+    return result[0] if result else None
+
+
+def incoming_minimums(archive):
+    """DCT: read PVE_MINIMUMS from a Dockers for PVE package in the same transaction.
+
+    The table is parsed as a literal; no code from the incoming package runs here.
+    """
+    import ast, io, subprocess, tarfile
+    if not archive.endswith('.deb') or not os.path.isfile(archive):
+        return None
+    payload = subprocess.run(['dpkg-deb', '--fsys-tarfile', archive], check=True, capture_output=True, timeout=60).stdout
+    with tarfile.open(fileobj=io.BytesIO(payload)) as handle:
+        member = handle.getmember('./opt/betterdocker/scripts/dctlib/requirements.py')
+        tree = ast.parse(handle.extractfile(member).read())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and [getattr(t, 'id', None) for t in node.targets] == ['PVE_MINIMUMS']:
+            return ast.literal_eval(node.value)
+    return None
+
+
+def supported_by(minimums, value):
+    import re
+    match = re.match(r'^(\d+)\.(\d+)\.(\d+)', value)
+    version = tuple(map(int, match.groups())) if match else ()
+    minimum = minimums.get(version[:2])
+    return minimum is not None and version >= minimum
+
+
 def main():
-    version = planned_pve_manager(sys.stdin.read().splitlines())
+    lines = sys.stdin.read().splitlines()
+    version = planned_pve_manager(lines)
     if version is None:
         return 0
     from dctlib.requirements import supported_pve
     if supported_pve('pve-manager/' + version):
         return 0
+    # DCT: the same transaction may install a Dockers for PVE release that supports it.
+    incoming = planned(lines, 'proxmox-betterdockers')
+    if incoming:
+        try:
+            minimums = incoming_minimums(incoming[1])
+        except Exception as error:  # Unknown layout: fall back to the installed release's view.
+            print('WARNING: Dockers for PVE could not read the incoming package requirements: ' + str(error), file=sys.stderr)
+            minimums = None
+        if minimums and supported_by(minimums, version):
+            print('Dockers for PVE ' + incoming[0] + ' in this transaction supports pve-manager ' + version + '.', file=sys.stderr)
+            return 0
     notice = ('Dockers for PVE does not support pve-manager ' + version + '. After this upgrade its PVE integration '
               'is inactive: DCT IDs are not reserved and PVE can give a DCT\'s ID to a new VM or CT.')
     # An unmounted cluster filesystem shows no DCTs; treat the inventory as unknown.
