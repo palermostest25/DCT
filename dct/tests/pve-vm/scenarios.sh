@@ -11,7 +11,22 @@ VMID=150
 export DEBIAN_FRONTEND=noninteractive
 step() { echo; echo "=== $*"; CURRENT="$*"; }
 pass() { echo "PASS $CURRENT"; }
-trap 'echo "FAIL ${CURRENT:-setup} (line $LINENO)"' ERR
+diagnostics() {
+    echo '--- diagnostics'
+    journalctl -n 120 --no-pager -o short-precise 2>/dev/null | grep -v 'pam_unix\|sshd' || true
+    tail -n 60 /var/log/betterdocker/*.log 2>/dev/null || true
+    pvesh get "/nodes/$NODE/tasks" --limit 5 --output-format json 2>/dev/null | jq -r '.[] | "\(.upid) \(.status)"' || true
+    echo '--- end diagnostics'
+}
+trap 'echo "FAIL ${CURRENT:-setup} (line $LINENO)"; diagnostics' ERR
+# Run a pvesh command that starts a task, keeping its output, and wait for the task.
+run_task() {
+    local out; out=$(mktemp)
+    if ! "$@" --output-format json >"$out" 2>&1; then cat "$out"; return 1; fi
+    local upid; upid=$(grep -o '"UPID:[^"]*"' "$out" | tail -1 | tr -d '"')
+    [[ -n $upid ]] || { echo "no task id in output:"; cat "$out"; return 1; }
+    wait_task "$upid"
+}
 
 version() { dpkg-query -W -f='${Version}' proxmox-betterdockers; }
 wait_task() {
@@ -52,7 +67,7 @@ pass
 step 'Create and start a DCT workload'
 deployment=$(jq -nc --arg c "$(printf 'services:\n  web:\n    image: busybox:1.36\n    command: ["sh", "-c", "mkdir -p /data && echo dct > /data/marker && exec httpd -f -p 8080 -h /data"]\n')" \
     --argjson id $VMID '{vmid: $id, name: "dct-smoke", mode: "compose", compose: $c, bridge: "vmbr0", ipv4mode: "none"}')
-wait_task "$(pvesh create "/nodes/$NODE/docker" --deployment "$deployment" --start 1 --output-format json | jq -r .)"
+run_task pvesh create "/nodes/$NODE/docker" --deployment "$deployment" --start 1
 for _ in $(seq 1 30); do [[ $(guests) == *'"running"'* ]] && break; sleep 5; done
 BEFORE=$(guests); echo "guests: $BEFORE"
 [[ $BEFORE == *'"running"'* ]]
@@ -70,8 +85,7 @@ if [[ $START == script ]]; then
 else
     step 'Proxmox VE Updates window lists the enhanced package'
     dct-distribution channel enhanced
-    pvesh create "/nodes/$NODE/apt/update" --output-format json | jq -r . > /tmp/upid
-    wait_task "$(cat /tmp/upid)"
+    run_task pvesh create "/nodes/$NODE/apt/update"
     pvesh get "/nodes/$NODE/apt/update" --output-format json | jq -r '.[] | "\(.Package) \(.OldVersion) -> \(.Version)"' | tee /tmp/updates
     grep -q '^proxmox-betterdockers .* -> .*+dct' /tmp/updates
     pass
@@ -92,7 +106,7 @@ step 'Switch to Original DCT through the Proxmox VE API (the panel button)'
 plan=$(pvesh get "/nodes/$NODE/docker/distribution/plan" --target original --output-format json)
 jq . <<<"$plan"
 [[ $(jq -r .ready <<<"$plan") == true ]]
-wait_task "$(pvesh create "/nodes/$NODE/docker/distribution/switch" --target original --plan "$(jq -r .plan_id <<<"$plan")" --output-format json | jq -r .)"
+run_task pvesh create "/nodes/$NODE/docker/distribution/switch" --target original --plan "$(jq -r .plan_id <<<"$plan")"
 [[ $(version) != *+dct* ]]
 integration_current
 [[ $(guests) == "$BEFORE" ]]
