@@ -6,7 +6,7 @@ Ext.define('PVE.betterdocker.Distribution', {
     initComponent: function () {
         const me = this;
         const node = me.pveSelNode.data.node;
-        const base = '/nodes/' + encodeURIComponent(node) + '/docker/distribution';
+        const base = '/nodes/' + encodeURIComponent(node) + '/dct';
         const grid = Ext.create('Ext.grid.Panel', {
             hideHeaders: true, disableSelection: true, border: false,
             store: { fields: ['key', 'value'], data: [] },

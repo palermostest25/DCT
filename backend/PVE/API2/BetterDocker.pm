@@ -790,9 +790,14 @@ require PVE::API2::BetterDocker::Snapshots;
 PVE::API2::BetterDocker::Snapshots::register_api();
 
 PVE::BetterDocker::Firewall::register_api(__PACKAGE__);
-# DCT: distribution panel API from the optional dct-distribution package.
-if (eval { require PVE::API2::DCTDistribution; 1 }) {
-    __PACKAGE__->register_method({ subclass => 'PVE::API2::DCTDistribution', path => 'distribution' });
+# DCT: distribution panel API (/nodes/{node}/dct) from the optional dct-distribution package.
+# Every child of this handler is a {id} path, and the PVE router refuses fixed siblings of a
+# regex path, so the panel API is a node-level sibling of 'docker'. register_method keys the
+# registry by the class name, so this works whichever module loads first.
+our $dct_distribution_registered;
+if (!$dct_distribution_registered && eval { require PVE::API2::DCTDistribution; 1 }) {
+    PVE::RESTHandler::register_method('PVE::API2::Nodes::Nodeinfo', { subclass => 'PVE::API2::DCTDistribution', path => 'dct' });
+    $dct_distribution_registered = 1;
 }
 package PVE::BetterDocker::BulkClient;
 sub get {

@@ -152,6 +152,24 @@ class TransactionGuard(unittest.TestCase):
         self.assertEqual(guard.planned(lines, 'proxmox-betterdockers'), ('0.21.0', '/b.deb'))
 
 
+class PanelApi(unittest.TestCase):
+    """PVE::RESTHandler refuses a fixed child next to a regex ({id}) child of one handler."""
+
+    def test_docker_handler_has_no_fixed_children(self):
+        import re
+        files = [ROOT / 'backend/PVE/API2/BetterDocker.pm', *(ROOT / 'backend/PVE/API2/BetterDocker').glob('*.pm'),
+                 *(ROOT / 'backend/PVE/BetterDocker').glob('*.pm')]
+        fixed = []
+        for path in files:
+            for value in re.findall(r"path\s*=>\s*'([^']*)'", path.read_text()):
+                if value and not value.startswith('{'):
+                    fixed.append(f'{path.name}: {value}')
+        # Only the DCT registration, which targets the node handler, may use a fixed path.
+        self.assertEqual(fixed, ['BetterDocker.pm: dct'])
+        self.assertIn("register_method('PVE::API2::Nodes::Nodeinfo', { subclass => 'PVE::API2::DCTDistribution', path => 'dct' })",
+                      (ROOT / 'backend/PVE/API2/BetterDocker.pm').read_text())
+
+
 class BuiltPackage(unittest.TestCase):
     """Checks on the exact package bytes produced by dct/packaging/build.py."""
 

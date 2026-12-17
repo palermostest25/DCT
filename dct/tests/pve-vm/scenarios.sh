@@ -100,21 +100,21 @@ else
 fi
 
 step 'Distribution API reports the enhanced build'
-pvesh get "/nodes/$NODE/docker/distribution" --output-format json | jq -c '{distribution, installed, channel, compatibility}'
+pvesh get "/nodes/$NODE/dct" --output-format json | jq -c '{distribution, installed, channel, compatibility}'
 pass
 
 step 'Switch to Original DCT through the Proxmox VE API (the panel button)'
-plan=$(pvesh get "/nodes/$NODE/docker/distribution/plan" --target original --output-format json)
+plan=$(pvesh get "/nodes/$NODE/dct/plan" --target original --output-format json)
 jq . <<<"$plan"
 [[ $(jq -r .ready <<<"$plan") == true ]]
-run_task pvesh create "/nodes/$NODE/docker/distribution/switch" --target original --plan "$(jq -r .plan_id <<<"$plan")"
+run_task pvesh create "/nodes/$NODE/dct/switch" --target original --plan "$(jq -r .plan_id <<<"$plan")"
 [[ $(version) != *+dct* ]]
 integration_current
 [[ $(guests) == "$BEFORE" ]]
 pass
 
 step 'The original build serves no DCT panel API'
-if pvesh get "/nodes/$NODE/docker/distribution/plan" --target original >/dev/null 2>&1; then
+if pvesh get "/nodes/$NODE/dct/plan" --target original >/dev/null 2>&1; then
     echo 'plan endpoint should be gone with the original build'; false
 fi
 pass

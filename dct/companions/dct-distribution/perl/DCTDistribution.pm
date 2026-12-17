@@ -1,6 +1,6 @@
 package PVE::API2::DCTDistribution;
 
-# DCT distribution panel API: /nodes/{node}/docker/distribution
+# DCT distribution panel API: /nodes/{node}/dct
 # Shipped by the dct-distribution package and mounted by the enhanced build of
 # Dockers for PVE. Every call runs one fixed dct-distribution subcommand; no
 # request value reaches a shell.
