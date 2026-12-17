@@ -107,7 +107,9 @@ jobs:
         id: kvm
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
-          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm && sudo udevadm settle || true
+          # udev applies the rule asynchronously; set the mode directly as well.
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
           if [ -w /dev/kvm ]; then echo available=true >> "$GITHUB_OUTPUT"; else echo available=false >> "$GITHUB_OUTPUT"; echo '::warning::No KVM on this runner: Proxmox VE integration tests cannot run'; fi
       - name: QEMU
         if: steps.kvm.outputs.available == 'true'

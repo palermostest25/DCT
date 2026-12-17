@@ -14,7 +14,7 @@ here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
 
 boot() {
     local disk=$1
-    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 10240 -nographic -serial "file:$dir/console.log" -monitor none \
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 10240 -display none -serial "file:$dir/console.log" -monitor none \
         -drive "file=$disk,if=virtio,cache=unsafe,discard=unmap" ${2:+-drive "file=$2,if=virtio,format=raw,readonly=on"} \
         -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8006-:8006 -device virtio-net-pci,netdev=n0 \
         -pidfile "$dir/qemu.pid" -daemonize
