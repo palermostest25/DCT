@@ -4,6 +4,11 @@ set -Eeuo pipefail
 export DEBIAN_FRONTEND=noninteractive
 case ${1:-} in
 stage1)
+    # The cloud image boots with BIOS GRUB on the virtio disk; tell grub-pc where it lives so
+    # kernel and grub upgrades can configure without a prompt.
+    disk=/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+    echo "grub-pc grub-pc/install_devices multiselect $disk" | debconf-set-selections
+    echo 'grub-pc grub-pc/install_devices_empty boolean false' | debconf-set-selections
     curl -fsSL --retry 5 https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg -o /usr/share/keyrings/proxmox-archive-keyring.gpg
     cat > /etc/apt/sources.list.d/pve-install-repo.sources <<SRC
 Types: deb

@@ -190,6 +190,8 @@ jobs:
         run: |
           if [ "${{ needs.build.result }}" != success ] || [ "${{ needs.upstream.result }}" != success ] || [ "${{ needs.pve.result }}" != success ]; then
             echo result=failed >> "$GITHUB_OUTPUT"
+            echo '::error::DCT integration tests failed'
+            exit 1
           elif [ "${{ needs.pve.outputs.kvm }}" != true ]; then
             echo result=unavailable >> "$GITHUB_OUTPUT"
           else
