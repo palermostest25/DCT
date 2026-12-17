@@ -35,7 +35,7 @@ jobs:
         run: sudo python3 dct/companions/dct-microvm/dct-microvm test
       - name: No silent fallback when the runtime is missing
         run: |
-          ! sudo docker run --rm --runtime kata-missing busybox:1.36 true 2>err.txt
+          if sudo docker run --rm --runtime kata-missing busybox:1.36 true 2>err.txt; then echo 'started without its runtime'; exit 1; fi
           cat err.txt
       - name: Compose with runtime kata
         run: |
@@ -61,5 +61,5 @@ jobs:
       - name: Unregister refuses nothing when unused, keeps other daemon settings
         run: |
           sudo python3 dct/companions/dct-microvm/dct-microvm remove
-          ! sudo docker run --rm --runtime kata busybox:1.36 true
+          if sudo docker run --rm --runtime kata busybox:1.36 true; then echo 'runtime still registered'; exit 1; fi
           sudo docker run --rm busybox:1.36 true

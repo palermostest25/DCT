@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag or commit to test (default: the selected branch)
+        description: 'Branch, tag or commit to test (default: the selected branch)'
         type: string
         default: ''
       promote:
@@ -69,7 +69,7 @@ jobs:
             dct-distribution doctor
             apt-get install -y -qq vim-tiny >/dev/null   # unrelated transactions pass the hooks
             apt-get purge -y -qq dct-distribution >/dev/null
-            ! ls /etc/apt/sources.list.d/dct.sources /etc/apt/apt.conf.d/79dct-distribution 2>/dev/null'
+            if ls /etc/apt/sources.list.d/dct.sources /etc/apt/apt.conf.d/79dct-distribution 2>/dev/null; then exit 1; fi'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: test-site, path: '${{ runner.temp }}/testsite/site', retention-days: 7 }
 
@@ -146,7 +146,7 @@ jobs:
         run: |
           grep -E '^(PASS|FAIL) ' "$RUNNER_TEMP/scenarios.log" | tee "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt" || true
           { echo "### Proxmox VE integration (${{ matrix.runtime }})"; echo; sed 's/^PASS /- ✅ /; s/^FAIL /- ❌ /' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"; } >> "$GITHUB_STEP_SUMMARY"
-          ! grep -q '^FAIL ' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"
+          if grep -q '^FAIL ' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"; then exit 1; fi
           grep -q '^PASS Interrupted package transaction recovery' "$RUNNER_TEMP/results-${{ matrix.runtime }}.txt"
       - name: Collect VM logs
         if: failure() && steps.kvm.outputs.available == 'true'

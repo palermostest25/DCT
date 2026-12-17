@@ -74,7 +74,7 @@ integration_current
 [[ $(guests) == "$BEFORE" ]]
 pass
 
-step 'A stale plan is refused'
+step 'The original build serves no DCT panel API'
 if pvesh get "/nodes/$NODE/docker/distribution/plan" --target original >/dev/null 2>&1; then
     echo 'plan endpoint should be gone with the original build'; false
 fi
