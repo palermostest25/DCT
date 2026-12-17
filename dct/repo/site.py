@@ -126,9 +126,12 @@ def write_compressed(path, data):
 
 
 def by_hash(path):
-    directory = path.parent / 'by-hash/SHA256'
-    directory.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(path, directory / sha256(path))
+    # APT fetches by the strongest hash in Release (SHA512), so publish both.
+    data = path.read_bytes()
+    for name in ('SHA256', 'SHA512'):
+        directory = path.parent / 'by-hash' / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / hashlib.new(name.lower(), data).hexdigest()).write_bytes(data)
 
 
 def build(args):
