@@ -29,16 +29,22 @@ stage2)
     apt-get remove -y -q linux-image-amd64 'linux-image-6.*' os-prober || true
     update-grub
     rm -f /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources
-    # An internal bridge for DCT endpoints (no physical ports).
-    cat >> /etc/network/interfaces <<NET
-
-auto vmbr0
-iface vmbr0 inet static
-	address 192.168.77.1/24
-	bridge-ports none
-	bridge-stp off
-	bridge-fd 0
+    # An internal bridge for DCT endpoints (no physical ports). The cloud image manages its
+    # network with systemd-networkd (netplan), so the bridge is defined there too.
+    cat > /etc/systemd/network/10-vmbr0.netdev <<NET
+[NetDev]
+Name=vmbr0
+Kind=bridge
 NET
+    cat > /etc/systemd/network/10-vmbr0.network <<NET
+[Match]
+Name=vmbr0
+
+[Network]
+Address=192.168.77.1/24
+ConfigureWithoutCarrier=yes
+NET
+    systemctl enable systemd-networkd
     pveversion -v | head -5
     apt-get clean
     fstrim -av || true

@@ -46,6 +46,7 @@ guests() { dct list --output-format json | jq -c '[.[] | {vmid, status}] | sort_
 integration_current() { python3 /usr/local/lib/betterdocker/patch.py status; systemctl is-active --quiet pveproxy pvedaemon; }
 
 apt-get install -y -q jq >/dev/null
+[[ -d /sys/class/net/vmbr0/bridge ]] || { echo "FAIL setup: test bridge vmbr0 is missing"; ip -br link; exit 1; }
 echo "Proxmox VE: $(pveversion)  kernel: $(uname -r)  runtime: $RUNTIME"
 
 if [[ $START == script ]]; then
