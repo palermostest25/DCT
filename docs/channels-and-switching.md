@@ -17,6 +17,8 @@ Version order: `0.20.3` (original) < `0.20.3+dct1~exp4` < `0.20.3+dct1` < `0.20.
 
 ## Switch to Original DCT
 
+![The Switch to Original DCT dialog](images/dct-switch-plan.png)
+
 In the web interface: *Node → DCT → Switch to Original DCT*. From a shell: `dct-distribution plan original`, then `dct-distribution switch original`.
 
 The switch:

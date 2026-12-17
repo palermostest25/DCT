@@ -26,6 +26,12 @@ Dockers for PVE brings Docker images and Compose stacks into the Proxmox VE inte
 - **No lock-in.** *Switch to Original DCT* in the web interface moves a node to the unmodified upstream packages. Your DCTs keep running.
 - **Optional microVMs (experimental).** Run selected services inside their own Kata Containers virtual machine.
 
+<p align="center">
+  <img src="../docs/images/dct-panel.png" width="49%" alt="The DCT panel on a Proxmox VE 9.3 node: distribution, versions, update channel and compatibility">
+  <img src="../docs/images/dct-switch-plan.png" width="49%" alt="The Switch to Original DCT dialog listing what will change before confirmation">
+</p>
+<p align="center"><sub>Screenshots from the automated Proxmox VE 9.3 integration test.</sub></p>
+
 ## Install
 
 On each Proxmox VE node, as root:
